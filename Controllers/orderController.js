@@ -9,6 +9,8 @@ import Variant from "../Models/Variant.js"
 import User from "../Models/User.js";
 import stripe from "../utils/stripe.js";
 import Coupon from "../Models/Coupon.js";
+import StripeWebhookEvent from "../Models/StripeWebhookEvent.js";
+
 
 export const createOrder = async (req, res) => {
     const userId = req.user._id;
@@ -348,92 +350,238 @@ export const stripeWebhook = asyncHandler(async (req, res) => {
     }
 
     console.log(`✅ Stripe event received: ${event.type}`);
+    ///worked b4 idempoytency
+    // if (event.type === "payment_intent.succeeded") {
+    //     const paymentIntent = event.data.object;
+    //     const orderId = paymentIntent.metadata.orderId;
+
+    //     // Populate both product and variant
+    //     const order = await Order.findById(orderId)
+    //         .populate("products.product")
+    //         .populate("products.variant");
+
+    //     if (!order) return res.json({ received: true });
+    //     if (order.isPaid) return res.json({ received: true });
+
+    //     // ✅ Mark order as paid
+    //     order.isPaid = true;
+    //     order.paidAt = new Date();
+    //     order.paymentIntent = {
+    //         id: paymentIntent.id,
+    //         amount: paymentIntent.amount / 100, // store as dollars
+    //         currency: paymentIntent.currency,
+    //         status: paymentIntent.status,
+    //         created: paymentIntent.created,
+    //     };
+    //     await order.save();
+
+    //     // 🔥 Update stock safely
+    //     try {
+    //         const productOps = [];
+    //         const variantOps = [];
+
+    //         order.products.forEach((item, idx) => {
+    //             console.log(`Processing order item #${idx}:`, {
+    //                 product: item.product?._id,
+    //                 variant: item.variant?._id,
+    //                 count: item.count,
+    //             });
+
+    //             // Product stock
+    //             if (item.product?._id && typeof item.product.stock === "number") {
+    //                 productOps.push({
+    //                     updateOne: {
+    //                         filter: { _id: item.product._id },
+    //                         update: { $inc: { stock: -item.count, sold: item.count } },
+    //                     },
+    //                 });
+    //             }
+
+    //             // Variant stock
+    //             if (item.variant?._id && typeof item.variant.quantity === "number") {
+    //                 variantOps.push({
+    //                     updateOne: {
+    //                         filter: { _id: item.variant._id },
+    //                         update: { $inc: { quantity: -item.count, sold: item.count } },
+    //                     },
+    //                 });
+    //             }
+    //         });
+
+    //         // Execute bulk writes separately
+    //         if (productOps.length > 0) {
+    //             console.log("Updating Product stock:", productOps);
+    //             await Product.bulkWrite(productOps);
+    //         }
+    //         if (variantOps.length > 0) {
+    //             console.log("Updating Variant stock:", variantOps);
+    //             await Variant.bulkWrite(variantOps);
+    //         }
+
+    //         console.log("✅ Stock updated successfully");
+    //     } catch (err) {
+    //         console.error("❌ Stock update failed:", err);
+    //     }
+
+    //     // 🎟️ Mark coupon as used if exists
+    //     if (order.appliedCoupon?.code) {
+    //         const couponCode = order.appliedCoupon.code.toUpperCase();
+    //         await Coupon.updateOne(
+    //             { code: couponCode },
+    //             { $addToSet: { usedBy: order.orderdBy } }
+    //         );
+    //         console.log(`✅ Coupon ${couponCode} applied for user ${order.orderdBy}`);
+    //     }
+
+    //     // 🧹 Clear cart
+    //     await Cart.deleteMany({ orderdBy: order.orderdBy });
+    //     console.log("🧹 Cart cleared for user", order.orderdBy);
+    // }
+
 
     if (event.type === "payment_intent.succeeded") {
         const paymentIntent = event.data.object;
         const orderId = paymentIntent.metadata.orderId;
 
-        // Populate both product and variant
-        const order = await Order.findById(orderId)
-            .populate("products.product")
-            .populate("products.variant");
+        const session = await mongoose.startSession();
 
-        if (!order) return res.json({ received: true });
-        if (order.isPaid) return res.json({ received: true });
-
-        // ✅ Mark order as paid
-        order.isPaid = true;
-        order.paidAt = new Date();
-        order.paymentIntent = {
-            id: paymentIntent.id,
-            amount: paymentIntent.amount / 100, // store as dollars
-            currency: paymentIntent.currency,
-            status: paymentIntent.status,
-            created: paymentIntent.created,
-        };
-        await order.save();
-
-        // 🔥 Update stock safely
         try {
-            const productOps = [];
-            const variantOps = [];
+            await session.withTransaction(async () => {
 
-            order.products.forEach((item, idx) => {
-                console.log(`Processing order item #${idx}:`, {
-                    product: item.product?._id,
-                    variant: item.variant?._id,
-                    count: item.count,
+                // 1. Register this Stripe event.
+                // The unique index prevents duplicate event IDs.
+                await StripeWebhookEvent.create(
+                    [{
+                        eventId: event.id,
+                        eventType: event.type,
+                    }],
+                    { session }
+                );
+
+                // 2. Find the order inside the transaction.
+                const order = await Order.findById(orderId)
+                    .populate("products.product")
+                    .populate("products.variant")
+                    .session(session);
+
+                if (!order) {
+                    throw new Error(`Order not found: ${orderId}`);
+                }
+
+                // 3. Existing state-based safeguard.
+                if (order.isPaid) {
+                    return;
+                }
+
+                // 4. Mark order as paid.
+                order.isPaid = true;
+                order.paidAt = new Date();
+
+                order.paymentIntent = {
+                    id: paymentIntent.id,
+                    amount: paymentIntent.amount / 100,
+                    currency: paymentIntent.currency,
+                    status: paymentIntent.status,
+                    created: paymentIntent.created,
+                };
+
+                await order.save({ session });
+
+                // 5. Prepare inventory updates.
+                const productOps = [];
+                const variantOps = [];
+
+                order.products.forEach((item, idx) => {
+                    console.log(`Processing order item #${idx}:`, {
+                        product: item.product?._id,
+                        variant: item.variant?._id,
+                        count: item.count,
+                    });
+
+                    if (
+                        item.product?._id &&
+                        typeof item.product.stock === "number"
+                    ) {
+                        productOps.push({
+                            updateOne: {
+                                filter: { _id: item.product._id },
+                                update: {
+                                    $inc: {
+                                        stock: -item.count,
+                                        sold: item.count,
+                                    },
+                                },
+                            },
+                        });
+                    }
+
+                    if (
+                        item.variant?._id &&
+                        typeof item.variant.quantity === "number"
+                    ) {
+                        variantOps.push({
+                            updateOne: {
+                                filter: { _id: item.variant._id },
+                                update: {
+                                    $inc: {
+                                        quantity: -item.count,
+                                        sold: item.count,
+                                    },
+                                },
+                            },
+                        });
+                    }
                 });
 
-                // Product stock
-                if (item.product?._id && typeof item.product.stock === "number") {
-                    productOps.push({
-                        updateOne: {
-                            filter: { _id: item.product._id },
-                            update: { $inc: { stock: -item.count, sold: item.count } },
-                        },
-                    });
+                // 6. Execute inventory updates inside the transaction.
+                if (productOps.length > 0) {
+                    await Product.bulkWrite(productOps, { session });
                 }
 
-                // Variant stock
-                if (item.variant?._id && typeof item.variant.quantity === "number") {
-                    variantOps.push({
-                        updateOne: {
-                            filter: { _id: item.variant._id },
-                            update: { $inc: { quantity: -item.count, sold: item.count } },
-                        },
-                    });
+                if (variantOps.length > 0) {
+                    await Variant.bulkWrite(variantOps, { session });
                 }
+
+                // 7. Mark coupon as used.
+                if (order.appliedCoupon?.code) {
+                    const couponCode =
+                        order.appliedCoupon.code.toUpperCase();
+
+                    await Coupon.updateOne(
+                        { code: couponCode },
+                        { $addToSet: { usedBy: order.orderdBy } },
+                        { session }
+                    );
+                }
+
+                // 8. Clear customer's cart.
+                await Cart.deleteMany(
+                    { orderdBy: order.orderdBy },
+                    { session }
+                );
+
+                console.log(
+                    `Payment webhook successfully processed for order ${order._id}`
+                );
             });
 
-            // Execute bulk writes separately
-            if (productOps.length > 0) {
-                console.log("Updating Product stock:", productOps);
-                await Product.bulkWrite(productOps);
-            }
-            if (variantOps.length > 0) {
-                console.log("Updating Variant stock:", variantOps);
-                await Variant.bulkWrite(variantOps);
-            }
+            return res.json({ received: true });
 
-            console.log("✅ Stock updated successfully");
         } catch (err) {
-            console.error("❌ Stock update failed:", err);
-        }
 
-        // 🎟️ Mark coupon as used if exists
-        if (order.appliedCoupon?.code) {
-            const couponCode = order.appliedCoupon.code.toUpperCase();
-            await Coupon.updateOne(
-                { code: couponCode },
-                { $addToSet: { usedBy: order.orderdBy } }
-            );
-            console.log(`✅ Coupon ${couponCode} applied for user ${order.orderdBy}`);
-        }
+            // A duplicate event ID means Stripe has already
+            // delivered this event successfully.
+            if (err.code === 11000) {
+                console.log(`Duplicate Stripe event ignored: ${event.id}`);
+                return res.json({ received: true });
+            }
 
-        // 🧹 Clear cart
-        await Cart.deleteMany({ orderdBy: order.orderdBy });
-        console.log("🧹 Cart cleared for user", order.orderdBy);
+            // Other errors must propagate so Stripe can retry.
+            throw err;
+
+        } finally {
+            await session.endSession();
+        }
     }
 
 

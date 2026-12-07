@@ -45,6 +45,7 @@ export const productBaseSchema = {
     // Arrays of objects from FormData (JSON strings)
     specifications: z.preprocess(
         val => {
+ 	    if (!val || val === "") return [];
             if (typeof val === "string") {
                 try {
                     return JSON.parse(val);

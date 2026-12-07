@@ -45,9 +45,10 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 app.use(cookieParser());
 const corsOptions = {
-    origin: true,
-    // ["http://localhost:5173"],
-    // ["https://eshop-frontend-69ze.vercel.app"],
+    origin:
+        // ["http://localhost:5173"],
+        //  true,
+        ["https://eshop-frontend-69ze.vercel.app"],
     credentials: true,
 };
 app.use(cors(corsOptions));
